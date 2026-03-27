@@ -1,0 +1,24 @@
+{
+    "name": "C Dev - Sockets & WebSockets",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "ms-vscode.cpptools",
+                "ms-vscode.cmake-tools",
+                "twxs.cmake"
+            ],
+            "settings": {
+                "C_Cpp.default.compilerPath": "/usr/bin/gcc",
+                "C_Cpp.default.cStandard": "c17",
+                "C_Cpp.default.intelliSenseMode": "linux-gcc-x64",
+                "editor.formatOnSave": true
+            }
+        }
+    },
+    "postCreateCommand": "gcc --version && echo '--- Dev container ready ---'",
+    "remoteUser": "vscode"
+}
+
