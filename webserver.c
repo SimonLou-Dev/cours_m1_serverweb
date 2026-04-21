@@ -9,12 +9,19 @@
 #include <sys/sendfile.h>
 #include <pthread.h>
 #include <limits.h>
+#include <signal.h>
+#include <linux/limits.h>
 
 #define PORT 8080
 #define BUFSZ 4096
 #define MAX_EVENTS 64
-#define NUM_WORKERS 4
+#define NUM_WORKERS 1
 #define WEBROOT "./www"
+
+// SIGINT
+
+volatile sig_atomic_t running = 1;
+int server_fd;
 
 // File d'attente thread-safe entre acceptor et workers
 typedef struct
@@ -27,6 +34,13 @@ typedef struct
 
 queue_t queue = {
     .head = 0, .tail = 0, .count = 0, .lock = PTHREAD_MUTEX_INITIALIZER, .not_empty = PTHREAD_COND_INITIALIZER};
+
+void handle_sigint(int sig)
+{
+    (void)sig;
+    running = 0;
+    close(server_fd);
+}
 
 void queue_push(int fd)
 {
@@ -61,6 +75,8 @@ const char *guess_mime(const char *path)
         return "text/css";
     if (strcmp(dot, ".png") == 0)
         return "image/png";
+    if (strcmp(dot, ".jpg") == 0)
+        return "image/jpg";
     if (strcmp(dot, ".json") == 0)
         return "application/json";
     return "application/octet-stream";
@@ -75,6 +91,7 @@ void send_error(int fd, int status, const char *text)
                      "Connection: close\r\n\r\n%s\n",
                      status, text, strlen(text) + 1, text);
     send(fd, buf, n, 0);
+    close(fd);
 }
 
 void handle_request(int fd, const char *buf)
@@ -86,16 +103,13 @@ void handle_request(int fd, const char *buf)
     {
         send_error(fd, 400, "Bad Request");
         printf("  [worker %d] Handle malformed request, 400\n", fd);
-        close(fd);
         return;
     }
-
     printf("  [worker %d] Handle %s %s\n", fd, method, url_path);
 
     if (!strstr(method, "GET"))
     {
         send_error(fd, 405, "Method Not Allowed");
-        close(fd);
         return;
     }
 
@@ -132,7 +146,7 @@ void handle_request(int fd, const char *buf)
 
     // V2rifie que le fichier est ouvrable
     int file_fd = open(resolved, O_RDONLY);
-    if (file_fd <= 0)
+    if (file_fd < 0)
     {
         send_error(fd, 500, "Internal Server Error");
         return;
@@ -146,8 +160,21 @@ void handle_request(int fd, const char *buf)
                         "Connection: close\r\n\r\n",
                         guess_mime(resolved), st.st_size);
 
-    send(fd, header, hlen, 0);
-    sendfile(fd, file_fd, NULL, st.st_size);
+    int rc = send(fd, header, hlen, 0);
+    if (rc < 0)
+    {
+
+        printf("  [worker %d] Broken pipe \n", fd);
+    }
+    else
+    {
+        int rcc = sendfile(fd, file_fd, NULL, st.st_size);
+        if (rcc < 0)
+        {
+            printf("  [worker %d] Broken pipe \n", fd);
+        }
+    }
+
     close(file_fd);
 }
 
@@ -168,7 +195,7 @@ void *worker(void *arg)
         }
         buf[n] = '\0';
 
-        handle_request(fd, buf); // a transforcer en handle request avec le 405 ET 400
+        handle_request(fd, buf);
         close(fd);
     }
     return NULL;
@@ -185,9 +212,12 @@ void *acceptor(void *arg)
 
     struct epoll_event events[MAX_EVENTS];
 
-    for (;;)
+    while (running)
     {
-        int nfds = epoll_wait(epfd, events, MAX_EVENTS, -1);
+        int nfds = epoll_wait(epfd, events, MAX_EVENTS, 500);
+
+        if (nfds < 0)
+            break; // epoll_wait interrompu par le signal -> EINTR
 
         for (int i = 0; i < nfds; i++)
         {
@@ -204,6 +234,9 @@ void *acceptor(void *arg)
             queue_push(cfd);
         }
     }
+
+    close(epfd);
+    printf("\n[!] Shutting down\n");
     return NULL;
 }
 
@@ -229,6 +262,10 @@ int main(void)
     printf("HTTP server on :%d (%d workers)\n", PORT, NUM_WORKERS);
 
     // Lance l'acceptor
+    server_fd = sfd;
+    signal(SIGINT, handle_sigint);
+    signal(SIGPIPE, SIG_IGN);
+
     pthread_t acc_tid;
     pthread_create(&acc_tid, NULL, acceptor, &sfd);
 
